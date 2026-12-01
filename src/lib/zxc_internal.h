@@ -2039,7 +2039,36 @@ typedef struct {
     uint32_t offset_bits; /**< log2(chunk_size) - governs epoch_mark shift. */
     uint32_t offset_mask; /**< (1U << offset_bits) - 1 */
     uint32_t max_epoch;   /**< 1U << (32 - offset_bits) */
+
+    zxc_allocator_t allocator; /**< Where memory_block and entropy_block come from;
+                                    no functions means the ZXC_ALIGNED_MALLOC pair. */
 } zxc_cctx_t;
+
+/**
+ * @brief Allocates @p size bytes from @p a, or with @c ZXC_MALLOC /
+ *        @c ZXC_ALIGNED_MALLOC when @p a is NULL or has no functions.
+ *
+ * @param[in] alignment A power of two, or 0 for the alignment of malloc.
+ */
+static inline void* zxc_alloc(const zxc_allocator_t* a, const size_t size, const size_t alignment) {
+    if (a && a->alloc) return a->alloc(a->opaque, size, alignment);
+    return alignment ? ZXC_ALIGNED_MALLOC(size, alignment) : ZXC_MALLOC(size);
+}
+
+/**
+ * @brief Releases a block zxc_alloc() returned with the same @p a and
+ *        @p alignment; NULL is a no-op.
+ */
+static inline void zxc_dealloc(const zxc_allocator_t* a, void* ptr, const size_t alignment) {
+    if (!ptr) return;
+    if (a && a->alloc) {
+        a->free(a->opaque, ptr);
+    } else if (alignment) {
+        ZXC_ALIGNED_FREE(ptr);
+    } else {
+        ZXC_FREE(ptr);
+    }
+}
 
 /**
  * @brief Initialises a ZXC compression / decompression context in place.
@@ -2061,6 +2090,14 @@ typedef struct {
  */
 int zxc_cctx_init(zxc_cctx_t* ctx, const size_t chunk_size, const int mode, const int level,
                   const int checksum_enabled, const size_t dict_size);
+
+/**
+ * @brief zxc_cctx_init() taking the context's buffers from @p allocator, NULL
+ *        for the ZXC_ALIGNED_MALLOC pair; the context keeps a copy of it.
+ */
+int zxc_cctx_init_with(zxc_cctx_t* ctx, const zxc_allocator_t* allocator, const size_t chunk_size,
+                       const int mode, const int level, const int checksum_enabled,
+                       const size_t dict_size);
 
 /**
  * @brief Attach the shared dictionary literal table to an initialised context.

@@ -372,6 +372,21 @@ typedef struct zxc_cctx_s zxc_cctx;
 typedef struct zxc_dctx_s zxc_dctx;
 
 /**
+ * @brief Memory functions a context takes all of its memory from (see
+ *        zxc_create_cctx_advanced() and zxc_create_dctx_advanced()).
+ *
+ * @c alloc returns a block of @p size bytes aligned to @p alignment, a power of
+ * two or 0 for the alignment of malloc, or NULL when it cannot. @c free
+ * releases a block @c alloc returned and is never called with NULL. Both are
+ * handed @c opaque.
+ */
+typedef struct {
+    void* (*alloc)(void* opaque, size_t size, size_t alignment);
+    void (*free)(void* opaque, void* ptr);
+    void* opaque;
+} zxc_allocator_t;
+
+/**
  * @brief Maximum compressed size for a single block.
  *
  * Unlike zxc_compress_bound(), this excludes file header, EOF block, and
@@ -542,6 +557,16 @@ ZXC_EXPORT size_t zxc_estimate_cctx_size(size_t src_size, int level);
 ZXC_EXPORT zxc_cctx* zxc_create_cctx(void);
 
 /**
+ * @brief zxc_create_cctx() taking the handle, the working buffers and the
+ *        dictionary copy from @p allocator.
+ *
+ * @param[in] allocator Memory functions, copied into the context; NULL is
+ *                      zxc_create_cctx().
+ * @return New context, or @c NULL on allocation failure.
+ */
+ZXC_EXPORT zxc_cctx* zxc_create_cctx_advanced(const zxc_allocator_t* allocator);
+
+/**
  * @brief Frees a compression context and its resources. @c NULL is a no-op.
  *
  * @param[in] cctx Context to free.
@@ -661,6 +686,16 @@ ZXC_EXPORT int64_t zxc_compress_cctx(zxc_cctx* cctx, const void* src, size_t src
  * @return New context, or @c NULL on allocation failure.
  */
 ZXC_EXPORT zxc_dctx* zxc_create_dctx(void);
+
+/**
+ * @brief zxc_create_dctx() taking the handle, the working buffers and the
+ *        dictionary copy from @p allocator.
+ *
+ * @param[in] allocator Memory functions, copied into the context; NULL is
+ *                      zxc_create_dctx().
+ * @return New context, or @c NULL on allocation failure.
+ */
+ZXC_EXPORT zxc_dctx* zxc_create_dctx_advanced(const zxc_allocator_t* allocator);
 
 /**
  * @brief Frees a decompression context and its resources. @c NULL is a no-op.
