@@ -272,6 +272,101 @@ int test_ctx_dict_copied(void) {
     return ok;
 }
 
+/* A test allocator: the blocks it handed out and did not get back, and how many
+ * more it grants before refusing (negative: never refuses). */
+typedef struct {
+    long live;
+    long grants;
+} test_allocator_state_t;
+
+static void* test_allocator_alloc(void* opaque, size_t size, size_t alignment) {
+    test_allocator_state_t* s = (test_allocator_state_t*)opaque;
+    if (s->grants == 0) return NULL;
+    void* p = test_aligned_alloc(alignment ? alignment : 16, size);
+    if (!p) return NULL;
+    if (s->grants > 0) s->grants--;
+    s->live++;
+    return p;
+}
+
+static void test_allocator_free(void* opaque, void* ptr) {
+    ((test_allocator_state_t*)opaque)->live--;
+    test_aligned_free(ptr);
+}
+
+/* Contexts created with an allocator take the handle, the working buffers, the
+ * decode-side entropy scratch and the dictionary copy from it, give every block
+ * back on free, and report a refused allocation as ZXC_ERROR_MEMORY. */
+int test_ctx_allocator(void) {
+    printf("=== TEST: Context API - contexts with an allocator ===\n");
+    const size_t n = 32 * 1024, dsz = 4096;
+    uint8_t* src = malloc(n);
+    uint8_t* dict = malloc(dsz);
+    uint8_t* comp = malloc(zxc_compress_bound(n));
+    uint8_t* dec = malloc(n);
+    uint8_t huf[ZXC_HUF_TABLE_SIZE];
+    test_allocator_state_t state = {0, -1};
+    const zxc_allocator_t allocator = {test_allocator_alloc, test_allocator_free, &state};
+    zxc_cctx* cctx = zxc_create_cctx_advanced(&allocator);
+    zxc_dctx* dctx = zxc_create_dctx_advanced(&allocator);
+    int ok = src && dict && comp && dec && cctx && dctx && state.live == 2;
+    if (ok) {
+        gen_lz_data(src, n);
+        for (size_t i = 0; i < dsz; i++) dict[i] = src[(i * 7) % n];
+        const void* const samples[] = {src};
+        ok = zxc_dict_train_huf(samples, &n, 1, dict, dsz, huf) == ZXC_OK &&
+             zxc_cctx_set_param(cctx, ZXC_C_LEVEL, ZXC_LEVEL_ULTRA) == ZXC_OK &&
+             zxc_cctx_set_dict(cctx, dict, dsz, huf) == ZXC_OK &&
+             zxc_dctx_set_dict(dctx, dict, dsz, huf) == ZXC_OK && state.live == 4;
+        if (!ok) printf("  [FAIL] setup: live=%ld\n", state.live);
+    }
+    if (ok) {
+        const int64_t csz = zxc_compress_cctx(cctx, src, n, comp, zxc_compress_bound(n));
+        const int64_t out = csz > 0 ? zxc_decompress_dctx(dctx, comp, (size_t)csz, dec, n) : csz;
+        if (out != (int64_t)n || memcmp(src, dec, n) != 0 || state.live < 6) {
+            printf("  [FAIL] roundtrip: csz=%lld out=%lld live=%ld\n", (long long)csz,
+                   (long long)out, state.live);
+            ok = 0;
+        }
+    }
+    zxc_free_cctx(cctx);
+    zxc_free_dctx(dctx);
+    if (ok && state.live != 0) {
+        printf("  [FAIL] %ld blocks left after free\n", state.live);
+        ok = 0;
+    }
+    if (ok) printf("  [PASS] every block comes from the allocator and goes back to it\n");
+
+    if (ok) {
+        test_allocator_state_t refusing = {0, 0};
+        const zxc_allocator_t none = {test_allocator_alloc, test_allocator_free, &refusing};
+        test_allocator_state_t one = {0, 1};
+        const zxc_allocator_t handle_only = {test_allocator_alloc, test_allocator_free, &one};
+        zxc_cctx* c = zxc_create_cctx_advanced(&handle_only);
+        const int64_t csz = c ? zxc_compress_cctx(c, src, n, comp, zxc_compress_bound(n)) : 0;
+        zxc_free_cctx(c);
+        test_allocator_state_t other = {0, 1};
+        const zxc_allocator_t dhandle_only = {test_allocator_alloc, test_allocator_free, &other};
+        zxc_dctx* d = zxc_create_dctx_advanced(&dhandle_only);
+        const int64_t good = zxc_compress(src, n, comp, zxc_compress_bound(n), 3);
+        const int64_t dout = d && good > 0 ? zxc_decompress_dctx(d, comp, (size_t)good, dec, n) : 0;
+        zxc_free_dctx(d);
+        if (zxc_create_cctx_advanced(&none) || zxc_create_dctx_advanced(&none) || !c ||
+            csz != ZXC_ERROR_MEMORY || !d || dout != ZXC_ERROR_MEMORY || one.live != 0 ||
+            other.live != 0 || refusing.live != 0) {
+            printf("  [FAIL] refusals: csz=%lld dout=%lld\n", (long long)csz, (long long)dout);
+            ok = 0;
+        }
+    }
+    if (ok) printf("  [PASS] a refused allocation is ZXC_ERROR_MEMORY or a NULL context\n");
+    free(src);
+    free(dict);
+    free(comp);
+    free(dec);
+    if (ok) printf("PASS\n\n");
+    return ok;
+}
+
 /* One compression parameter: identifier, bounds and default. */
 typedef struct {
     zxc_cparam_t p;

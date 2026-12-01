@@ -318,6 +318,12 @@ int zxc_cctx_init_in_workspace(zxc_cctx_t* RESTRICT ctx, void* RESTRICT workspac
  */
 int zxc_cctx_init(zxc_cctx_t* RESTRICT ctx, const size_t chunk_size, const int mode,
                   const int level, const int checksum_enabled, const size_t dict_size) {
+    return zxc_cctx_init_with(ctx, NULL, chunk_size, mode, level, checksum_enabled, dict_size);
+}
+
+int zxc_cctx_init_with(zxc_cctx_t* RESTRICT ctx, const zxc_allocator_t* allocator,
+                       const size_t chunk_size, const int mode, const int level,
+                       const int checksum_enabled, const size_t dict_size) {
     if (UNLIKELY(chunk_size == 0)) return ZXC_ERROR_NULL_INPUT;
     // Heap contexts defer the decode-side entropy scratch to the first entropy
     // section; static workspaces must have it already, they may never allocate.
@@ -326,19 +332,20 @@ int zxc_cctx_init(zxc_cctx_t* RESTRICT ctx, const size_t chunk_size, const int m
         compute_cctx_layout(chunk_size, mode, level, dict_size, defer_entropy).total;
     if (UNLIKELY(total == 0)) return ZXC_ERROR_NULL_INPUT;
 
-    uint8_t* const mem = (uint8_t*)ZXC_ALIGNED_MALLOC(total, ZXC_CACHE_LINE_SIZE);
+    uint8_t* const mem = (uint8_t*)zxc_alloc(allocator, total, ZXC_CACHE_LINE_SIZE);
     if (UNLIKELY(!mem)) return ZXC_ERROR_MEMORY;
 
     const int rc = zxc_cctx_init_in_workspace(ctx, mem, total, chunk_size, mode, level,
                                               checksum_enabled, dict_size, defer_entropy);
     if (UNLIKELY(rc != ZXC_OK)) {
         // LCOV_EXCL_START
-        ZXC_ALIGNED_FREE(mem);
+        zxc_dealloc(allocator, mem, ZXC_CACHE_LINE_SIZE);
         return rc;
         // LCOV_EXCL_STOP
     }
     // Library-owned buffer: record the allocation so zxc_cctx_free frees it.
     ctx->memory_block = mem;
+    if (allocator) ctx->allocator = *allocator;
     return ZXC_OK;
 }
 
@@ -360,7 +367,7 @@ int zxc_cctx_alloc_entropy_scratch(zxc_cctx_t* ctx) {
     zxc_dctx_entropy_sizes(ctx->work_buf_cap - ZXC_DECOMPRESS_TAIL_PAD, &sz_tok, &sz_pivco);
     const size_t total = ZXC_ALIGN_CL(sz_tok) + ZXC_ALIGN_CL(sz_pivco);
 
-    uint8_t* const mem = (uint8_t*)ZXC_ALIGNED_MALLOC(total, ZXC_CACHE_LINE_SIZE);
+    uint8_t* const mem = (uint8_t*)zxc_alloc(&ctx->allocator, total, ZXC_CACHE_LINE_SIZE);
     if (UNLIKELY(!mem)) return ZXC_ERROR_MEMORY;  // LCOV_EXCL_LINE
 
     ctx->entropy_block = mem;
@@ -379,11 +386,11 @@ int zxc_cctx_alloc_entropy_scratch(zxc_cctx_t* ctx) {
  */
 void zxc_cctx_free(zxc_cctx_t* ctx) {
     if (ctx->memory_block) {
-        ZXC_ALIGNED_FREE(ctx->memory_block);
+        zxc_dealloc(&ctx->allocator, ctx->memory_block, ZXC_CACHE_LINE_SIZE);
         ctx->memory_block = NULL;
     }
     if (ctx->entropy_block) {
-        ZXC_ALIGNED_FREE(ctx->entropy_block);
+        zxc_dealloc(&ctx->allocator, ctx->entropy_block, ZXC_CACHE_LINE_SIZE);
         ctx->entropy_block = NULL;
     }
 

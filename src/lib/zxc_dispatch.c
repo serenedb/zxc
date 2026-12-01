@@ -1042,17 +1042,17 @@ typedef struct {
  *
  * The previous copy survives a refused call, so the parameter keeps its value.
  */
-static int zxc_dict_copy_set(zxc_dict_copy_t* c, const void* dict, const size_t dict_size,
-                             const void* dict_huf) {
+static int zxc_dict_copy_set(zxc_dict_copy_t* c, const zxc_allocator_t* allocator, const void* dict,
+                             const size_t dict_size, const void* dict_huf) {
     uint8_t* copy = NULL;
     if (dict && dict_size > 0) {
         if (UNLIKELY(dict_size > ZXC_DICT_SIZE_MAX)) return ZXC_ERROR_DICT_TOO_LARGE;
-        copy = (uint8_t*)ZXC_MALLOC(dict_size);
+        copy = (uint8_t*)zxc_alloc(allocator, dict_size, 0);
         if (UNLIKELY(!copy)) return ZXC_ERROR_MEMORY;  // LCOV_EXCL_LINE
         ZXC_MEMCPY(copy, dict, dict_size);
         if (dict_huf) ZXC_MEMCPY(c->huf, dict_huf, ZXC_HUF_TABLE_SIZE);
     }
-    ZXC_FREE(c->data);
+    zxc_dealloc(allocator, c->data, 0);
     c->data = copy;
     c->size = copy ? dict_size : 0;
     c->has_huf = copy && dict_huf;
@@ -1071,6 +1071,7 @@ struct zxc_cctx_s {
     int init_level;                        /* level a static workspace was carved for */
     int huf_cached;                        /* inner carries the table below */
     uint8_t huf_cache[ZXC_HUF_TABLE_SIZE]; /* last table attached */
+    zxc_allocator_t allocator;             /* the handle, inner's buffers and dict_copy */
 };
 
 /**
@@ -1112,9 +1113,13 @@ static zxc_cparams_t zxc_cparams_defaults(void) {
     return (zxc_cparams_t){.level = ZXC_LEVEL_DEFAULT, .block_size = ZXC_BLOCK_SIZE_DEFAULT};
 }
 
-zxc_cctx* zxc_create_cctx(void) {
-    zxc_cctx* const cctx = (zxc_cctx*)ZXC_CALLOC(1, sizeof(zxc_cctx));
+zxc_cctx* zxc_create_cctx(void) { return zxc_create_cctx_advanced(NULL); }
+
+zxc_cctx* zxc_create_cctx_advanced(const zxc_allocator_t* allocator) {
+    zxc_cctx* const cctx = (zxc_cctx*)zxc_alloc(allocator, sizeof(zxc_cctx), 0);
     if (UNLIKELY(!cctx)) return NULL;  // LCOV_EXCL_LINE
+    ZXC_MEMSET(cctx, 0, sizeof(zxc_cctx));
+    if (allocator) cctx->allocator = *allocator;
     cctx->params = zxc_cparams_defaults();
     cctx->init_level = ZXC_LEVEL_DEFAULT;
     return cctx;
@@ -1250,7 +1255,7 @@ int zxc_cctx_set_dict(zxc_cctx* cctx, const void* dict, const size_t dict_size,
 #endif
     // No room for the dictionary prefix in a workspace carved without it.
     if (UNLIKELY(cctx->owns_workspace && dict && dict_size > 0)) return ZXC_ERROR_DICT_UNSUPPORTED;
-    const int rc = zxc_dict_copy_set(&cctx->dict_copy, dict, dict_size, dict_huf);
+    const int rc = zxc_dict_copy_set(&cctx->dict_copy, &cctx->allocator, dict, dict_size, dict_huf);
     if (UNLIKELY(rc != ZXC_OK)) return rc;
     cctx->params.dict = cctx->dict_copy.data;
     cctx->params.dict_size = cctx->dict_copy.size;
@@ -1267,7 +1272,7 @@ int zxc_cctx_set_progress(zxc_cctx* cctx, const zxc_progress_callback_t cb, void
 
 int zxc_cctx_reset(zxc_cctx* cctx) {
     if (UNLIKELY(!cctx)) return ZXC_ERROR_NULL_INPUT;
-    (void)zxc_dict_copy_set(&cctx->dict_copy, NULL, 0, NULL);
+    (void)zxc_dict_copy_set(&cctx->dict_copy, &cctx->allocator, NULL, 0, NULL);
     cctx->params = zxc_cparams_defaults();
     // A static workspace keeps what it was carved for.
     if (cctx->owns_workspace) {
@@ -1290,8 +1295,9 @@ void zxc_free_cctx(zxc_cctx* cctx) {
     // which we do not own. Free is a no-op; the caller owns the workspace.
     if (cctx->owns_workspace) return;
     if (cctx->initialized) zxc_cctx_free(&cctx->inner);
-    ZXC_FREE(cctx->dict_copy.data);
-    ZXC_FREE(cctx);
+    const zxc_allocator_t allocator = cctx->allocator;
+    zxc_dealloc(&allocator, cctx->dict_copy.data, 0);
+    zxc_dealloc(&allocator, cctx, 0);
 }
 
 /**
@@ -1332,8 +1338,8 @@ static int64_t zxc_compress_cctx_resolved(zxc_cctx* cctx, const void* RESTRICT s
             cctx->initialized = 0;
         }
         // LCOV_EXCL_START
-        if (UNLIKELY(zxc_cctx_init(&cctx->inner, eff_chunk, 1, o.level, o.checksum, dict_size) !=
-                     ZXC_OK))
+        if (UNLIKELY(zxc_cctx_init_with(&cctx->inner, &cctx->allocator, eff_chunk, 1, o.level,
+                                        o.checksum, dict_size) != ZXC_OK))
             return ZXC_ERROR_MEMORY;
         // LCOV_EXCL_STOP
         cctx->last_block_size = eff_chunk;
@@ -1449,10 +1455,16 @@ struct zxc_dctx_s {
     zxc_dparams_t params;      /* in force; see zxc_dctx_set_param() */
     zxc_dict_copy_t dict_copy; /* what params.dict / dict_huf point into */
     uint8_t huf_cache[ZXC_HUF_TABLE_SIZE]; /* last table attached */
+    zxc_allocator_t allocator;             /* the handle, inner's buffers and dict_copy */
 };
 
-zxc_dctx* zxc_create_dctx(void) {
-    zxc_dctx* const dctx = (zxc_dctx*)ZXC_CALLOC(1, sizeof(zxc_dctx));
+zxc_dctx* zxc_create_dctx(void) { return zxc_create_dctx_advanced(NULL); }
+
+zxc_dctx* zxc_create_dctx_advanced(const zxc_allocator_t* allocator) {
+    zxc_dctx* const dctx = (zxc_dctx*)zxc_alloc(allocator, sizeof(zxc_dctx), 0);
+    if (UNLIKELY(!dctx)) return NULL;  // LCOV_EXCL_LINE
+    ZXC_MEMSET(dctx, 0, sizeof(zxc_dctx));
+    if (allocator) dctx->allocator = *allocator;
     return dctx;
 }
 
@@ -1519,7 +1531,7 @@ int zxc_dctx_set_dict(zxc_dctx* dctx, const void* dict, const size_t dict_size,
     if (UNLIKELY(dict && dict_size > 0)) return ZXC_ERROR_DICT_UNSUPPORTED;
 #endif
     if (UNLIKELY(dctx->owns_workspace && dict && dict_size > 0)) return ZXC_ERROR_DICT_UNSUPPORTED;
-    const int rc = zxc_dict_copy_set(&dctx->dict_copy, dict, dict_size, dict_huf);
+    const int rc = zxc_dict_copy_set(&dctx->dict_copy, &dctx->allocator, dict, dict_size, dict_huf);
     if (UNLIKELY(rc != ZXC_OK)) return rc;
     dctx->params.dict = dctx->dict_copy.data;
     dctx->params.dict_size = dctx->dict_copy.size;
@@ -1535,7 +1547,8 @@ int zxc_dctx_ref_dict(zxc_dctx* dctx, const void* dict, const size_t dict_size) 
 #endif
     if (UNLIKELY(dctx->owns_workspace && attach)) return ZXC_ERROR_DICT_UNSUPPORTED;
     if (UNLIKELY(dict_size > ZXC_DICT_SIZE_MAX)) return ZXC_ERROR_DICT_TOO_LARGE;
-    if (dctx->dict_copy.data) (void)zxc_dict_copy_set(&dctx->dict_copy, NULL, 0, NULL);
+    if (dctx->dict_copy.data)
+        (void)zxc_dict_copy_set(&dctx->dict_copy, &dctx->allocator, NULL, 0, NULL);
     dctx->params.dict = attach ? dict : NULL;
     dctx->params.dict_size = attach ? dict_size : 0;
     dctx->params.dict_huf = NULL;
@@ -1551,7 +1564,7 @@ int zxc_dctx_set_progress(zxc_dctx* dctx, const zxc_progress_callback_t cb, void
 
 int zxc_dctx_reset(zxc_dctx* dctx) {
     if (UNLIKELY(!dctx)) return ZXC_ERROR_NULL_INPUT;
-    (void)zxc_dict_copy_set(&dctx->dict_copy, NULL, 0, NULL);
+    (void)zxc_dict_copy_set(&dctx->dict_copy, &dctx->allocator, NULL, 0, NULL);
     ZXC_MEMSET(&dctx->params, 0, sizeof(dctx->params));
     return ZXC_OK;
 }
@@ -1568,8 +1581,9 @@ void zxc_free_dctx(zxc_dctx* dctx) {
     // which we do not own. Free is a no-op; the caller owns the workspace.
     if (dctx->owns_workspace) return;
     if (dctx->initialized) zxc_cctx_free(&dctx->inner);
-    ZXC_FREE(dctx->dict_copy.data);
-    ZXC_FREE(dctx);
+    const zxc_allocator_t allocator = dctx->allocator;
+    zxc_dealloc(&allocator, dctx->dict_copy.data, 0);
+    zxc_dealloc(&allocator, dctx, 0);
 }
 
 /**
@@ -1646,7 +1660,8 @@ static int zxc_dctx_carve(zxc_dctx* dctx, const size_t chunk_size, const size_t 
             dctx->initialized = 0;
         }
         // LCOV_EXCL_START
-        if (UNLIKELY(zxc_cctx_init(&dctx->inner, chunk_size, 0, 0, checksum, dict_size) != ZXC_OK))
+        if (UNLIKELY(zxc_cctx_init_with(&dctx->inner, &dctx->allocator, chunk_size, 0, 0, checksum,
+                                        dict_size) != ZXC_OK))
             return ZXC_ERROR_MEMORY;
         // LCOV_EXCL_STOP
         dctx->last_block_size = chunk_size;
@@ -1909,8 +1924,8 @@ static int64_t zxc_compress_block_resolved(zxc_cctx* cctx, const void* RESTRICT 
             // LCOV_EXCL_STOP
         }
         // LCOV_EXCL_START
-        if (UNLIKELY(zxc_cctx_init(&cctx->inner, effective_block_size, 1, o.level, o.checksum,
-                                   b_dict_size) != ZXC_OK))
+        if (UNLIKELY(zxc_cctx_init_with(&cctx->inner, &cctx->allocator, effective_block_size, 1,
+                                        o.level, o.checksum, b_dict_size) != ZXC_OK))
             return ZXC_ERROR_MEMORY;
         // LCOV_EXCL_STOP
         cctx->last_block_size = effective_block_size;
@@ -2038,8 +2053,8 @@ static int zxc_dctx_prepare(zxc_dctx* RESTRICT dctx, const size_t block_size,
         dctx->initialized = 0;
     }
     // LCOV_EXCL_START
-    if (UNLIKELY(zxc_cctx_init(&dctx->inner, block_size, 0, 0, checksum_enabled, dict_size) !=
-                 ZXC_OK))
+    if (UNLIKELY(zxc_cctx_init_with(&dctx->inner, &dctx->allocator, block_size, 0, 0,
+                                    checksum_enabled, dict_size) != ZXC_OK))
         return ZXC_ERROR_MEMORY;
     // LCOV_EXCL_STOP
     dctx->last_block_size = block_size;

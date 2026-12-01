@@ -83,6 +83,7 @@ static const test_entry_t g_tests[] = {
     TEST_CASE(test_cctx_favor_decode_speed),
     TEST_CASE(test_dctx_param_contract),
     TEST_CASE_DICT(test_ctx_dict_copied),
+    TEST_CASE_DICT(test_ctx_allocator),
     TEST_CASE(test_cctx_configured_archives),
     TEST_CASE(test_estimate_cctx_size),
 
